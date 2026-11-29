@@ -1,0 +1,6 @@
+__GTOP_META__
+broken-host
+__GTOP_GPUS__
+NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.
+__GTOP_SMI_RC__:9
+__GTOP_END__

@@ -1,0 +1,14 @@
+__GTOP_META__
+hpc-login
+__GTOP_USER__
+researcher
+__GTOP_SLURM_PRESENT__
+__GTOP_SLURM_PARTITIONS__
+all*|up|infinite
+__GTOP_SLURM_NODES__
+NodeName=hpc-node01 Arch=x86_64 CoresPerSocket=12 CPUAlloc=16 CPUEfctv=24 CPUTot=24 CPULoad=13.03 Gres=gpu:V100:2(S:0),localdisk:ssd0:400G Version=26.05.5 RealMemory=385000 AllocMem=176128 State=MIXED Partitions=all
+NodeName=hpc-node05 CPUAlloc=48 CPUEfctv=48 CPUTot=48 CPULoad=0.16 Gres=gpu:A100:8(S:0-1),localdisk:ssd0:1600G Version=26.05.5 RealMemory=1031000 AllocMem=1019000 State=ALLOCATED+DRAIN Partitions=all
+__GTOP_SLURM_JOBS_V2__
+90001|user-a|all|RUNNING|10-12:00:00|infinite|hpc-node05|None|cpu=48,mem=1019G,gres/gpu=8|gres/gpu:8|N/A|1|48|train
+90002|user-a|all|RUNNING|03:11:00|infinite|hpc-node01|None|cpu=16,mem=16G,gres/gpu=2|gres/gpu:2|N/A|1|16|eval
+__GTOP_END__

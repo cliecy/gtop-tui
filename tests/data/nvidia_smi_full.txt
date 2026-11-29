@@ -1,0 +1,14 @@
+__GTOP_META__
+gpu-box-01
+__GTOP_GPUS__
+0, GPU-aaaa-0000, NVIDIA H100 80GB HBM3, 550.90.07, 92, 81, 65536, 81559, 68, 540.25, 700.00, [N/A], P0
+1, GPU-bbbb-1111, NVIDIA GeForce RTX 4090, 550.90.07, 3, 1, 256, 24564, 34, 21.5, 450.00, 30, P8
+__GTOP_PROCS__
+GPU-aaaa-0000, 12345, /opt/conda/bin/python3, 64800
+GPU-aaaa-0000, 99999, /weird,path/worker, [N/A]
+__GTOP_GPROCS__
+GPU-bbbb-1111, 1400, /usr/lib/xorg/Xorg, 180
+__GTOP_PS__
+12345 alice 2-03:14:05 python3 train.py --lr 1e-4
+ 1400 root  15:20 /usr/lib/xorg/Xorg :0
+__GTOP_END__

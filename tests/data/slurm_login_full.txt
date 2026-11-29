@@ -1,0 +1,16 @@
+__GTOP_META__
+login01.hpc.edu
+__GTOP_USER__
+cliecy
+__GTOP_SLURM_PRESENT__
+__GTOP_SLURM_PARTITIONS__
+gpu*|up|7-00:00:00
+a100|up|3-00:00:00
+__GTOP_SLURM_NODES__
+NodeName=gpu-01 Arch=x86_64 CoresPerSocket=64 CPUAlloc=64 CPUTot=128 CPULoad=31.50 Gres=gpu:nvidia_h100:8(S:0-1) CfgTRES=cpu=128,mem=1024G,gres/gpu=8,gres/gpu:nvidia_h100=8 AllocTRES=cpu=64,mem=512G,gres/gpu=4,gres/gpu:nvidia_h100=4 RealMemory=1024000 AllocMem=512000 State=MIXED Partitions=gpu
+NodeName=gpu-02 CPUAlloc=0 CPUTot=128 CPULoad=0.05 Gres=gpu:a100:8 CfgTRES=cpu=128,mem=512G,gres/gpu=8,gres/gpu:a100=8 AllocTRES= RealMemory=512000 AllocMem=0 State=IDLE Partitions=gpu,a100
+NodeName=gpu-03 CPUAlloc=0 CPUTot=128 CPULoad=0.01 Gres=gpu:a100:8 CfgTRES=cpu=128,mem=512G,gres/gpu=8,gres/gpu:a100:8 AllocTRES= RealMemory=512000 AllocMem=0 State=IDLE+DRAIN Reason=ECC GPU error [root@2026-11-22] Partitions=a100
+__GTOP_SLURM_JOBS_V2__
+10023|cliecy|gpu|RUNNING|02:15:30|2-00:00:00|gpu-01|None|cpu=64,mem=512G,gres/gpu=4,gres/gpu:nvidia_h100=4|gres/gpu:nvidia_h100:4|N/A|1|64|train|pipe|name
+10024|alice|a100|PENDING|0:00|1-00:00:00||(Resources)|N/A|gres/gpu:a100:8|N/A|2|128|big-run
+__GTOP_END__

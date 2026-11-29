@@ -1,0 +1,33 @@
+[project]
+name = "gtop-tui"
+description = "GTop for Linux/terminal: live multi-host GPU & Slurm monitor over SSH (Textual TUI port of the macOS GTop core)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "cliecy" }]
+keywords = ["gpu", "nvidia-smi", "slurm", "ssh", "monitor", "tui", "textual"]
+dependencies = [
+    "textual>=1.0",
+]
+dynamic = ["version"]
+
+[project.scripts]
+gtop-tui = "gtop.app:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/gtop/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gtop"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

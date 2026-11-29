@@ -1,0 +1,15 @@
+__GTOP_META__
+old-slurm-login
+__GTOP_USER__
+researcher
+__GTOP_SLURM_PRESENT__
+__GTOP_SLURM_PARTITIONS__
+gpu*|up|infinite
+__GTOP_SLURM_NODES__
+__GTOP_SLURM_SINFO__
+node01|gpu*|mix|gpu:v100:4|16/16/0/32|256000|8.4
+node02|gpu*|idle|gpu:v100:4|0/32/0/32|256000|0.1
+__GTOP_SLURM_JOBS_V2__
+__GTOP_SLURM_JOBS_V1__
+501|researcher|gpu|RUNNING|00:45:10|1-00:00:00|node01|None|gres/gpu:v100:2|1|16|eval-job
+__GTOP_END__
