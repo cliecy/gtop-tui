@@ -40,7 +40,7 @@ from .render import (
     util_style,
 )
 from .settings_store import SettingsStore
-from .ssh_client import SSHClient
+from .ssh_client import SSHClient, SSHClientError
 from .ssh_config import SSHConfigParser
 from .store import ClusterMonitorStore
 
@@ -476,6 +476,12 @@ class GTopApp(App):
                     snapshot = await self.store.probe_slurm_node_live_gpu(alias, node, job_id)
                 except asyncio.CancelledError:
                     raise
+                except SSHClientError as exc:
+                    if self._live_gen == gen:
+                        # exc.detail drops the generic "请确认免密钥…" prefix —
+                        # for pam_slurm_adopt denials that prefix is misleading
+                        self._live_error = exc.detail or str(exc)
+                        self._dirty = True
                 except Exception as exc:
                     if self._live_gen == gen:
                         self._live_error = str(exc)
@@ -942,7 +948,10 @@ class GTopApp(App):
         if snapshot is not None:
             header_bits.append(f"方法 {snapshot.method.display_name} · 延迟 {snapshot.latency_ms}ms · 采样 {fmt_ago(snapshot.timestamp, now)}")
         if self._live_error:
-            err = self._live_error if len(self._live_error) <= 80 else self._live_error[:79] + "…"
+            # No 80/200-char truncation: the .hint Static wraps, and the
+            # pam_slurm_adopt actionable tail MUST stay readable (advised by
+            # adv-11 render check). Cap only against pathological stderr.
+            err = self._live_error if len(self._live_error) <= 500 else self._live_error[:499] + "…"
             header_bits.append(f"探测失败：{err}（保留上次数据）")
         self.query_one("#live-header", Static).update(" · ".join(header_bits))
 
