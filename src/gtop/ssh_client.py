@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import time
 import uuid
 from pathlib import Path
@@ -25,6 +26,11 @@ from .nvidia_smi import (
 )
 from .ssh_config import expand_tilde
 from .slurm import SlurmLiveNodeSnapshot, SlurmLiveProbeMethod
+
+
+def _resolve_ssh_executable() -> str:
+    """按 PATH 查找 ssh（NixOS 等没有 /usr/bin/ssh 的系统），找不到再回退 /usr/bin/ssh。"""
+    return shutil.which("ssh", path=_build_subprocess_environment()["PATH"]) or "/usr/bin/ssh"
 
 
 class SSHClientError(Exception):
@@ -106,7 +112,7 @@ class SSHClient:
 
         start = time.monotonic()
         result = await self._run_subprocess(
-            executable="/usr/bin/ssh",
+            executable=_resolve_ssh_executable(),
             arguments=args,
             stdin_file=self.probe_script_path,
             timeout_seconds=timeout_seconds,
@@ -172,7 +178,7 @@ class SSHClient:
             start = time.monotonic()
             try:
                 result = await self._run_subprocess(
-                    executable="/usr/bin/ssh",
+                    executable=_resolve_ssh_executable(),
                     arguments=base_args + [remote_cmd],
                     stdin_file=self.smi_only_script_path,
                     timeout_seconds=timeout_seconds,
@@ -236,7 +242,7 @@ class SSHClient:
         args += ["-o", f"ControlPath={control_path}", "-O", "exit", alias]
         try:
             proc = await asyncio.create_subprocess_exec(
-                "/usr/bin/ssh", *args,
+                _resolve_ssh_executable(), *args,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -266,7 +272,7 @@ class SSHClient:
         async def _close(socket_path: str) -> None:
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    "/usr/bin/ssh", "-S", socket_path, "-O", "exit", "placeholder",
+                    _resolve_ssh_executable(), "-S", socket_path, "-O", "exit", "placeholder",
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
@@ -425,6 +431,8 @@ def _build_subprocess_environment() -> dict[str, str]:
         "/opt/homebrew/sbin",
         "/usr/local/bin",
         f"{home}/.local/bin",
+        f"/etc/profiles/per-user/{os.environ.get('USER', '')}/bin",
+        "/run/current-system/sw/bin",
         "/usr/bin",
         "/bin",
         "/usr/sbin",
