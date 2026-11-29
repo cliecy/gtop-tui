@@ -1,6 +1,6 @@
 # GTop TUI — 终端版 GPU / Slurm 集群实时监控
 
-macOS 原生应用 [GTop](https://github.com/zephyr-zdz) 的 Linux/终端版本：**同一个软件的多平台实现**。自动解析 `~/.ssh/config`，通过系统 `ssh`（ControlMaster 多路复用长连接）并发采集多台服务器的 `nvidia-smi` 状态与 Slurm 集群信息，汇总为一个 Textual TUI 实时看板。
+[macOS 原生应用 GTop (gtop-gui)](https://github.com/cliecy/gtop-gui) 的 Linux/终端版本：**同一个软件的多平台实现**。自动解析 `~/.ssh/config`，通过系统 `ssh`（ControlMaster 多路复用长连接）并发采集多台服务器的 `nvidia-smi` 状态与 Slurm 集群信息，汇总为一个 Textual TUI 实时看板。
 
 核心逻辑（ssh 配置解析、探测脚本、nvidia-smi / Slurm 输出解析、过滤规则、调度状态机）从 Swift `GTopCore` 1:1 移植，行为规范由两端共享的测试 fixture（`tests/data/`）锁定。
 
@@ -16,10 +16,12 @@ macOS 原生应用 [GTop](https://github.com/zephyr-zdz) 的 Linux/终端版本�
 ## 安装
 
 ```sh
-uv tool install ~/Projects/gtop-tui   # 或 pipx install
+uv tool install git+https://github.com/cliecy/gtop-tui   # 或 pipx install git+...
+# 本地开发模式（源码修改即生效）：
+uv tool install -e ~/Projects/gtop-tui
 
 # 日常使用建议 alias 接管 gtop（不影响 gsched 等其他工具）：
-echo "alias gtop='gtop-tui'" >> ~/.bashrc
+echo "alias gtop='gtop-tui'" >> ~/.zshrc
 ```
 
 ## 使用

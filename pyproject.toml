@@ -11,6 +11,10 @@ dependencies = [
 ]
 dynamic = ["version"]
 
+[project.urls]
+Homepage = "https://github.com/cliecy/gtop-tui"
+"macOS 版 (gtop-gui)" = "https://github.com/cliecy/gtop-gui"
+
 [project.scripts]
 gtop-tui = "gtop.app:main"
 
