@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 
 from rich.text import Text
 
@@ -103,7 +104,7 @@ async def _scenario(tmp_path) -> None:
         hosts_table = app.query_one("#table-hosts")
         assert hosts_table.row_count == 2
 
-        # 2) Cycle through all five views; exactly one visible, focus follows
+        # 2) Cycle through all views; exactly one visible, focus follows
         for key, view, table_id in [
             ("2", "overview", "table-gpus"),
             ("3", "idle", "table-idle"),
@@ -113,7 +114,7 @@ async def _scenario(tmp_path) -> None:
         ]:
             await pilot.press(key)
             assert app.current_view == view, f"key {key} should switch to {view}"
-            visible = [v for v in ("picker", "overview", "idle", "processes", "slurm") if not app.query_one(f"#view-{v}").has_class("hidden")]
+            visible = [v for v in ("picker", "overview", "idle", "processes", "slurm", "detail", "node-live") if not app.query_one(f"#view-{v}").has_class("hidden")]
             assert visible == [view], f"only {view} should be visible, got {visible}"
             assert app.focused is not None and app.focused.id == table_id
 
@@ -171,7 +172,22 @@ async def _scenario(tmp_path) -> None:
         await pilot.pause()
         assert app.query_one("#table-gpus").row_count == 0
 
-        # 9) Quit: awaitable shutdown completes before loop teardown
+        # 9) Enter on picker row drills into host detail (offline/unmonitored OK)
+        await pilot.press("1")
+        await pilot.press("enter")
+        assert app.current_view == "detail"
+        assert app._detail_alias == "speed-test-a"
+        app._tick()
+        await pilot.pause()
+        detail_header = app.query_one("#detail-header").content
+        assert "speed-test-a" in str(detail_header)
+        assert "未监控" in str(detail_header)   # Enter must NOT change monitoring state
+        assert not store.host_states["speed-test-a"].is_monitored
+        # Esc returns to the previous view (picker)
+        await pilot.press("escape")
+        assert app.current_view == "picker"
+
+        # 10) Quit: awaitable shutdown completes before loop teardown
         await pilot.press("q")
 
     assert store._poll_task is None, "shutdown() must cancel the poll loop"
@@ -193,5 +209,154 @@ def test_reconcile_token_includes_style(tmp_path):
             assert tok_red[1] != tok_green[1]
             plain = app._cell_token("plain-string")
             assert plain == ("plain-string", "")
+
+    asyncio.run(_inner())
+
+
+# ----------------------------------------------------------------------------
+# Slurm node live drill-down (v1.1)
+# ----------------------------------------------------------------------------
+
+
+def _live_snapshot():
+    from gtop.slurm import SlurmLiveNodeSnapshot, SlurmLiveProbeMethod
+    return SlurmLiveNodeSnapshot(
+        node_name="hpc-node9",
+        job_id=None,
+        method=SlurmLiveProbeMethod.direct_node_ssh,
+        gpus=[_fake_gpu(0, util=91.0)],
+        latency_ms=88,
+        timestamp=asyncio.get_running_loop().time(),
+    )
+
+
+def test_node_live_drilldown_cancel_and_generation(tmp_path):
+    async def _inner():
+        app = _make_app(tmp_path)
+        store = app.store
+        probed: list[tuple[str, str, str | None]] = []
+
+        async def fake_probe(login_alias, node_name, job_id):
+            probed.append((login_alias, node_name, job_id))
+            await asyncio.sleep(0.02)
+            snap = _live_snapshot()
+            snap.node_name = node_name
+            return snap
+
+        store.probe_slurm_node_live_gpu = fake_probe  # type: ignore[method-assign]
+
+        async with app.run_test(size=(120, 40)) as pilot:
+            # enter live drill-down for node A
+            app._enter_node_live("login-a", "nodeA", None)
+            assert app.current_view == "node-live"
+            gen_a = app._live_gen
+            await asyncio.sleep(0.1)
+            await pilot.pause()
+            app._tick()
+            await pilot.pause()
+            live_table = app.query_one("#table-live-gpus")
+            assert live_table.row_count == 1
+            assert "nodeA" in str(app.query_one("#live-header").content)
+
+            # jump straight out via 5 (leave while probing) -> task must die
+            await pilot.press("5")
+            assert app.current_view == "slurm"
+            assert app._live_task is None
+            cancelled_gen = app._live_gen
+            assert cancelled_gen > gen_a
+
+            # immediately enter a DIFFERENT node: stale loop must not overwrite
+            app._enter_node_live("login-a", "nodeB", "90001")
+            gen_b = app._live_gen
+            await asyncio.sleep(0.1)
+            await pilot.pause()
+            app._tick()
+            await pilot.pause()
+            assert "nodeB" in str(app.query_one("#live-header").content)
+            assert probed[-1] == ("login-a", "nodeB", "90001")
+
+            # Esc cancels and returns to previous base view
+            await pilot.press("escape")
+            assert app._live_task is None
+            assert app.current_view == "slurm"
+
+            await pilot.press("q")
+
+    asyncio.run(_inner())
+
+
+def test_run_subprocess_cancellation_kills_child_and_cleans_tmp():
+    """Cancelling an in-flight probe must kill the ssh child, remove temp
+    IO files, and re-raise CancelledError (advisor-checked lifecycle)."""
+
+    async def _inner():
+        from gtop.ssh_client import SSHClient
+        client = SSHClient()
+
+        async def _victim():
+            return await client._run_subprocess(
+                executable="/bin/sleep",
+                arguments=["30"],
+                stdin_file=None,
+                timeout_seconds=30.0,
+            )
+
+        task = asyncio.ensure_future(_victim())
+        await asyncio.sleep(0.2)  # let the child spawn
+        task.cancel()
+        try:
+            await task
+            raise AssertionError("expected CancelledError")
+        except asyncio.CancelledError:
+            pass
+        # temp IO files cleaned for the cancelled run
+        leftovers = [f for f in os.listdir(client.io_dir)]
+        assert leftovers == [], f"temp files leaked: {leftovers}"
+        # the child sleep is actually dead
+        await asyncio.sleep(0.1)
+        result = await asyncio.create_subprocess_exec(
+            "pgrep", "-f", "sleep 30",
+            stdout=asyncio.subprocess.PIPE,
+        )
+        out, _ = await result.communicate()
+        assert not out.strip(), f"child still alive: {out!r}"
+
+    asyncio.run(_inner())
+
+
+def test_pam_slurm_adopt_hint(tmp_path):
+    """Direct node ssh denied by pam_slurm_adopt must surface the actionable
+    AUTH_FAILED hint even though stderr's LAST line is 'Connection closed'."""
+
+    async def _inner():
+        from gtop.ssh_client import SSHClient, SSHClientError, _ProcessOutput
+
+        client = SSHClient()
+
+        async def fake_run(executable, arguments, stdin_file, timeout_seconds):
+            return _ProcessOutput(
+                exit_code=255,
+                stdout="",
+                stderr=(
+                    "Access denied by pam_slurm_adopt: you have no active jobs on this node\n"
+                    "Connection closed by UNKNOWN port 65535"
+                ),
+            )
+
+        client._run_subprocess = fake_run  # type: ignore[method-assign]
+        try:
+            await client.probe_slurm_node_live_gpu(
+                login_alias="peacock",
+                node_name="hpc-node01",
+                job_id=None,
+                ssh_config_path="/nonexistent",
+                timeout_seconds=5.0,
+            )
+        except SSHClientError as exc:
+            assert exc.kind == SSHClientError.AUTH_FAILED
+            assert "pam_slurm_adopt" in exc.detail
+            assert "srun --jobid" in exc.detail
+        else:
+            raise AssertionError("expected AUTH_FAILED with pam hint")
 
     asyncio.run(_inner())

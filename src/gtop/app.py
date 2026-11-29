@@ -51,6 +51,8 @@ VIDEOS = {
     "idle": "view-idle",
     "processes": "view-processes",
     "slurm": "view-slurm",
+    "detail": "view-detail",
+    "node-live": "view-node-live",
 }
 
 VIEW_TITLES = {
@@ -59,6 +61,8 @@ VIEW_TITLES = {
     "idle": "空闲 GPU 发现",
     "processes": "集群进程",
     "slurm": "Slurm 集群",
+    "detail": "主机详情",
+    "node-live": "Slurm 节点实时探测",
 }
 
 
@@ -110,11 +114,18 @@ class GTopApp(App):
     .view.hidden {
         display: none;
     }
-    #table-hosts, #table-gpus, #table-idle, #table-processes {
+    #table-hosts, #table-gpus, #table-idle, #table-processes, #table-live-gpus {
         height: 1fr;
     }
     #table-host-summary {
         height: auto;
+    }
+    #table-detail-gpus {
+        height: auto;
+        max-height: 40%;
+    }
+    #table-detail-processes {
+        height: 1fr;
     }
     #slurm-scroll {
         height: 1fr;
@@ -151,6 +162,7 @@ class GTopApp(App):
     BINDINGS = BINDINGS + [
         ("plus", "adjust_interval(1)", "加速"),
         ("minus", "adjust_interval(-1)", "减速"),
+        ("escape", "escape_view", "返回"),
     ]
 
     def __init__(self, store: ClusterMonitorStore | None = None):
@@ -160,6 +172,15 @@ class GTopApp(App):
         self._dirty = True
         self._cache: dict[str, dict[str, tuple]] = {}
         self._col_keys: dict[str, list] = {}
+        # host detail view state
+        self._detail_alias: str | None = None
+        self._prev_view: str = "overview"
+        # node-live drill-down state (generation counter guards stale writes)
+        self._live_gen = 0
+        self._live_task: "asyncio.Task | None" = None
+        self._live_snapshot = None
+        self._live_error: str | None = None
+        self._live_header = ""
 
     # ------------------------------------------------------------------
     # Textual lifecycle
@@ -189,6 +210,15 @@ class GTopApp(App):
                 yield DataTable(id="table-slurm-partitions", cursor_type="row", zebra_stripes=True)
                 yield DataTable(id="table-slurm-nodes", cursor_type="row", zebra_stripes=True)
                 yield DataTable(id="table-slurm-jobs", cursor_type="row", zebra_stripes=True)
+        with Vertical(id="view-detail", classes="view"):
+            yield Static("", id="detail-header", classes="hint")
+            yield Static("", id="detail-gpu-title", classes="hint")
+            yield DataTable(id="table-detail-gpus", cursor_type="row", zebra_stripes=True)
+            yield Static("", id="detail-procs-title", classes="hint")
+            yield DataTable(id="table-detail-processes", cursor_type="row", zebra_stripes=True)
+        with Vertical(id="view-node-live", classes="view"):
+            yield Static("", id="live-header", classes="hint")
+            yield DataTable(id="table-live-gpus", cursor_type="row", zebra_stripes=True)
         yield Footer()
 
     # NOTE: visibility is managed via the `.hidden` class; see CSS `.view.hidden`.
@@ -201,7 +231,6 @@ class GTopApp(App):
         for view_id in VIDEOS.values():
             container = self.query_one(f"#{view_id}")
             container.add_class("hidden")
-
         self._setup_tables()
         self.set_interval(0.4, self._tick)
 
@@ -215,6 +244,7 @@ class GTopApp(App):
 
     async def on_unmount(self) -> None:
         # Awaitable teardown so ssh -O exit actually runs before the loop dies.
+        self._cancel_live_task()
         if self._store is not None:
             try:
                 await self._store.shutdown()
@@ -297,6 +327,9 @@ class GTopApp(App):
     def action_show_view(self, view: str) -> None:
         if view not in VIDEOS:
             return
+        # Leaving the live drill-down must stop its probe loop
+        if self.current_view == "node-live" and view != "node-live":
+            self._cancel_live_task()
         self.current_view = view
         self._show_only(view)
         self._dirty = True
@@ -306,6 +339,8 @@ class GTopApp(App):
             "idle": "table-idle",
             "processes": "table-processes",
             "slurm": "table-slurm-nodes",
+            "detail": "table-detail-gpus",
+            "node-live": "table-live-gpus",
         }
         table = self.query_one(f"#{focus_map[view]}", DataTable)
         if not table.row_count:
@@ -351,6 +386,117 @@ class GTopApp(App):
             return
         aliases = [s.config.alias for s in self.store.monitored_host_states]
         self.store.set_hosts_selected(aliases, False)
+
+    def action_escape_view(self) -> None:
+        if self.current_view in ("detail", "node-live"):
+            if self.current_view == "node-live":
+                self._cancel_live_task()
+            target = self._prev_view if self._prev_view in ("picker", "overview", "idle", "processes", "slurm") else "overview"
+            self.action_show_view(target)
+
+    # ------------------------------------------------------------------
+    # Drill-down: host detail / Slurm node live probe
+    # ------------------------------------------------------------------
+
+    def on_data_table_row_selected(self, event) -> None:
+        """Enter on a row: dispatch by table id (advisor-checked interaction)."""
+        table_id = event.data_table.id if event.data_table else None
+        if table_id not in ("table-hosts", "table-host-summary", "table-slurm-nodes", "table-slurm-jobs"):
+            return
+        row_key = event.row_key
+        key = row_key.value if hasattr(row_key, "value") else str(row_key)
+        if not key:
+            return
+        if table_id in ("table-hosts", "table-host-summary"):
+            self._enter_host_detail(key)
+        elif table_id == "table-slurm-nodes":
+            alias, _sep, node = key.partition("::")
+            if alias and node:
+                job_id = self._my_job_on_node(alias, node)
+                self._enter_node_live(alias, node, job_id)
+        elif table_id == "table-slurm-jobs":
+            alias, _sep, job_id = key.partition("::")
+            if not (alias and job_id):
+                return
+            job = None
+            for host, candidate in self.store.all_slurm_jobs:
+                if host.config.alias == alias and candidate.job_id == job_id:
+                    job = candidate
+                    break
+            if job is None:
+                return
+            if not job.expanded_nodes:
+                self.notify(f"作业 {job_id} 尚未分配节点（{job.state.short_label(job.raw_state)}），无法下钻", timeout=4)
+                return
+            self._enter_node_live(alias, job.expanded_nodes[0], job_id)
+
+    def _enter_host_detail(self, alias: str) -> None:
+        self._prev_view = self.current_view
+        self._detail_alias = alias
+        self.action_show_view("detail")
+
+    def _my_job_on_node(self, login_alias: str, node_name: str) -> str | None:
+        """If the current user has a running job on this node, return its ID so
+        the live probe can reuse it with `srun --jobid --overlap` (compressed
+        node lists are pre-expanded by the parser)."""
+        state = self.store.host_states.get(login_alias)
+        slurm = state.slurm if state else None
+        if slurm is None:
+            return None
+        for job in slurm.my_running_jobs:
+            if node_name in job.expanded_nodes:
+                return job.job_id
+        return None
+
+    def _enter_node_live(self, login_alias: str, node_name: str, job_id: str | None) -> None:
+        self._prev_view = self.current_view
+        self._cancel_live_task()
+        self._live_gen += 1
+        self._live_snapshot = None
+        self._live_error = None
+        self._live_header = self._live_header_text(login_alias, node_name, job_id)
+        tag = f"{login_alias}::{node_name}"
+        self._live_alias_node = tag
+        self.action_show_view("node-live")
+        self._spawn_live_task(login_alias, node_name, job_id, self._live_gen)
+
+    def _live_header_text(self, alias: str, node: str, job_id: str | None) -> str:
+        via = f"srun --jobid={job_id} --overlap（作业内）" if job_id else "登录节点 SSH 直连"
+        return f" {alias} → {node} · {via} · Esc 返回并停止探测"
+
+    def _spawn_live_task(self, alias: str, node: str, job_id: str | None, gen: int) -> None:
+        async def _loop() -> None:
+            interval = max(3.0, self.store.settings.refresh_interval_seconds)
+            while (
+                self._live_gen == gen
+                and self.current_view == "node-live"
+                and self.is_running
+            ):
+                try:
+                    snapshot = await self.store.probe_slurm_node_live_gpu(alias, node, job_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if self._live_gen == gen:
+                        self._live_error = str(exc)
+                        self._dirty = True
+                else:
+                    if self._live_gen == gen:
+                        # generation check: stale loops must not overwrite a
+                        # re-entered view's data
+                        self._live_snapshot = snapshot
+                        self._live_error = None
+                        self._live_header = self._live_header_text(alias, node, job_id)
+                        self._dirty = True
+                await asyncio.sleep(interval)
+
+        self._live_task = asyncio.ensure_future(_loop())
+
+    def _cancel_live_task(self) -> None:
+        if self._live_task is not None:
+            self._live_gen += 1  # invalidate any in-flight write-back
+            self._live_task.cancel()
+            self._live_task = None
 
     def action_copy_action(self) -> None:  # binding target
         if self.current_view == "idle":
@@ -491,6 +637,10 @@ class GTopApp(App):
             self._render_processes()
         elif self.current_view == "slurm":
             self._render_slurm()
+        elif self.current_view == "detail":
+            self._render_detail()
+        elif self.current_view == "node-live":
+            self._render_node_live()
 
     def _render_hosts(self) -> None:
         table_id = "table-hosts"
@@ -710,6 +860,115 @@ class GTopApp(App):
         header.update(" · ".join(chunks))
 
     # ------------------------------------------------------------------
+    # Rendering: host detail & node-live drill-down
+    # ------------------------------------------------------------------
+
+    def _render_detail(self) -> None:
+        alias = self._detail_alias
+        state = self.store.host_states.get(alias) if alias else None
+        if state is None:
+            self.query_one("#detail-header", Static).update(f" 未知主机：{alias}")
+            self._reconcile_table("table-detail-gpus", {})
+            self._reconcile_table("table-detail-processes", {})
+            return
+
+        now = time.time()
+        cfg = state.config
+        age = fmt_ago(state.last_updated, now)
+        header_bits = [f" {cfg.alias} · {state.effective_group} · {cfg.connection_summary}"]
+        if state.last_updated:
+            header_bits.append(f"状态 {state.status.label} · 采样 {age}")
+        else:
+            header_bits.append(f"状态 {state.status.label} · 从未采样")
+        if state.slurm is not None:
+            header_bits.append("Slurm 登录节点 · 按 5 查看集群看板")
+        if not state.is_monitored:
+            header_bits.append("未监控 · 在选择器(1)按空格勾选")
+        if state.status.error_detail:
+            header_bits.append(state.status.error_detail)
+        self.query_one("#detail-header", Static).update(" · ".join(header_bits))
+
+        gpu_rows: dict[str, list] = {}
+        if state.status.is_online:
+            for gpu in state.gpus:
+                history = state.history_by_gpu.get(gpu.id, [])
+                utils = [p.gpu_utilization for p in history]
+                users = {p.user for p in gpu.processes}
+                user_hint = ",".join(sorted(users))
+                if len(user_hint) > 18:
+                    user_hint = user_hint[:17] + "…"
+                key = f"{alias}::{gpu.index}"
+                gpu_rows[key] = [
+                    _tx(str(gpu.index)),
+                    _tx(gpu.short_name),
+                    make_bar(gpu.gpu_utilization or 0),
+                    make_bar(gpu.memory_percent),
+                    _tx(fmt_mem_pair(gpu.memory_used_mib, gpu.memory_total_mib)),
+                    _tx(fmt_temp(gpu.temperature_c), temp_style(gpu.temperature_c)),
+                    _tx(fmt_power(gpu.power_draw_w, gpu.power_limit_w)),
+                    _tx(gpu.pstate or "—", "dim"),
+                    sparkline(utils),
+                    _tx(str(len(gpu.processes))),
+                    _tx(user_hint, "cyan" if users else "dim"),
+                ]
+        self._reconcile_table("table-detail-gpus", gpu_rows)
+        self.query_one("#detail-gpu-title", Static).update(
+            f" GPU 矩阵（{len(gpu_rows)} 张）" if gpu_rows else " GPU 矩阵（无数据）"
+        )
+
+        proc_rows: dict[str, list] = {}
+        procs = [(gpu, p) for gpu in state.gpus if gpu.processes for p in gpu.processes]
+        procs.sort(key=lambda e: (e[1].used_memory_mib if e[1].used_memory_mib is not None else -1), reverse=True)
+        for gpu, proc in procs:
+            key = f"{gpu.index}::{proc.pid}::{proc.type.short_label}"
+            proc_rows[key] = [
+                _tx(str(gpu.index)),
+                _tx(proc.type.short_label, "green" if proc.type.value == "Compute" else "magenta"),
+                _tx(str(proc.pid)),
+                _tx(proc.user, "cyan"),
+                _tx(f"{proc.used_memory_mib:.0f}M" if proc.used_memory_mib is not None else "—"),
+                _tx(proc.elapsed_time or "—", "dim"),
+                _tx(proc.display_name),
+            ]
+        self._reconcile_table("table-detail-processes", proc_rows)
+        self.query_one("#detail-procs-title", Static).update(
+            f" 该主机进程（{len(proc_rows)} 条）" if proc_rows else " 该主机进程（无）"
+        )
+
+    def _render_node_live(self) -> None:
+        now = time.time()
+        header_bits = [self._live_header]
+        snapshot = self._live_snapshot
+        if snapshot is not None:
+            header_bits.append(f"方法 {snapshot.method.display_name} · 延迟 {snapshot.latency_ms}ms · 采样 {fmt_ago(snapshot.timestamp, now)}")
+        if self._live_error:
+            err = self._live_error if len(self._live_error) <= 80 else self._live_error[:79] + "…"
+            header_bits.append(f"探测失败：{err}（保留上次数据）")
+        self.query_one("#live-header", Static).update(" · ".join(header_bits))
+
+        rows: dict[str, list] = {}
+        if snapshot is not None:
+            for gpu in snapshot.gpus:
+                users = {p.user for p in gpu.processes}
+                user_hint = ",".join(sorted(users))
+                if len(user_hint) > 18:
+                    user_hint = user_hint[:17] + "…"
+                key = f"live::{gpu.index}"
+                rows[key] = [
+                    _tx(str(gpu.index)),
+                    _tx(gpu.short_name),
+                    make_bar(gpu.gpu_utilization or 0),
+                    make_bar(gpu.memory_percent),
+                    _tx(fmt_mem_pair(gpu.memory_used_mib, gpu.memory_total_mib)),
+                    _tx(fmt_temp(gpu.temperature_c), temp_style(gpu.temperature_c)),
+                    _tx(fmt_power(gpu.power_draw_w, gpu.power_limit_w)),
+                    _tx(gpu.pstate or "—", "dim"),
+                    _tx(str(len(gpu.processes))),
+                    _tx(user_hint, "cyan" if users else "dim"),
+                ]
+        self._reconcile_table("table-live-gpus", rows)
+
+    # ------------------------------------------------------------------
     # Table headers (idempotent; called lazily on first render per table)
     # ------------------------------------------------------------------
 
@@ -722,6 +981,9 @@ class GTopApp(App):
         "table-slurm-partitions": ["分区", "可用", "节点", "GPU 总", "已用", "空闲", "GPU 型号"],
         "table-slurm-nodes": ["节点", "分区", "状态", "GPU 型号", "已用/总", "空闲", "CPU", "内存(GiB)", "负载", "DRAIN 原因"],
         "table-slurm-jobs": ["ID", "用户", "名称", "分区", "状态", "GPUs", "时长", "节点", "排队原因"],
+        "table-detail-gpus": ["GPU", "型号", "利用率", "显存", "显存用量", "温度", "功耗", "P", "最近", "进程", "用户"],
+        "table-detail-processes": ["GPU", "类型", "PID", "用户", "显存", "时长", "命令"],
+        "table-live-gpus": ["GPU", "型号", "利用率", "显存", "显存用量", "温度", "功耗", "P", "进程", "用户"],
     }
 
     def _setup_tables(self) -> None:

@@ -167,6 +167,7 @@ class SSHClient:
             ))
 
         last_error: Optional[Exception] = None
+        collected_stderr: list[str] = []
         for method, remote_cmd in attempts:
             start = time.monotonic()
             try:
@@ -179,6 +180,8 @@ class SSHClient:
                 elapsed_ms = max(1, int((time.monotonic() - start) * 1000))
                 stdout = result.stdout
                 stderr = result.stderr.strip()
+                if stderr:
+                    collected_stderr.append(stderr)
 
                 if not stdout.strip():
                     msg = _summarize_ssh_stderr(stderr, result.exit_code)
@@ -198,10 +201,19 @@ class SSHClient:
                 last_error = exc
 
         detail = str(last_error) if last_error else f"无法连接到计算节点 {node_name}"
-        if job_id is None and ("permission denied" in detail.lower() or "access denied" in detail.lower()):
+        raw_stderr_all = "\n".join(collected_stderr).lower()
+        # _summarize_ssh_stderr keeps only the LAST line, so an upstream
+        # "Access denied by pam_slurm_adopt …" would be swallowed by a trailing
+        # "Connection closed" line — check the FULL stderr for the real cause.
+        access_denied = (
+            "access denied" in raw_stderr_all
+            or "permission denied" in raw_stderr_all
+            or "pam_slurm_adopt" in raw_stderr_all
+        )
+        if job_id is None and access_denied:
             raise SSHClientError(
                 SSHClientError.AUTH_FAILED,
-                f"集群限制直接 SSH 登录计算节点 {node_name}（{detail}）。若你在此节点有运行中的作业，请从作业列表点击该作业通过 srun --overlap 探测。",
+                f"集群限制直接 SSH 登录计算节点 {node_name}（pam_slurm_adopt：需要你在该节点有活跃作业，当前：{detail}）。「实时探测」仅在节点上有你的运行中作业时可用——从作业列表 Enter 你的作业走 srun --jobid --overlap 探测。",
             )
         if last_error is not None:
             raise last_error
@@ -364,6 +376,20 @@ class SSHClient:
                     pass
             await _cleanup()
             raise SSHClientError(SSHClientError.TIMEOUT) from None
+        except asyncio.CancelledError:
+            # Caller bailed (e.g. Esc out of a live drill-down while the probe
+            # was in flight): kill the ssh child & clean temp files, keep the
+            # shared ControlMaster socket alive, then re-raise.
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=2)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                pass
+            await _cleanup()
+            raise
 
         # Regular files never block on read even if a background ControlPersist
         # mux child inherited the FDs.
