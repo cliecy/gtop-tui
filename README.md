@@ -64,6 +64,8 @@ uv run gtop-tui
 uv run python scripts/screenshot.py <你的主机别名>
 ```
 
+维护与发版流程见 [AGENTS.md](AGENTS.md)，改动记录见 [CHANGELOG.md](CHANGELOG.md)。
+
 ## 与 macOS 版的关系
 
 | | macOS (gtop-gui) | Linux (gtop-tui) |
