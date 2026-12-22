@@ -1,0 +1,236 @@
+name: Release
+
+# Publishes a release when the "Release X.Y.Z" pull request lands on master: when CI passes on master for the
+# commit that introduced the current version and no published release has that version, this builds the
+# package, tags that commit, publishes the GitHub release with notes from CHANGELOG and opens the Homebrew
+# tap PR. Every later passing CI run on master, or a manual run, retries a release that failed.
+#
+# A dry run (Actions → Release → Run workflow → dry_run) stops before anything is created and keeps the
+# package and notes as artifacts. It works for the current version even if that is already released.
+#
+# publish and homebrew run in the `release` environment, which only master can use. Its only secret:
+#   TAP_TOKEN  optional: fine-grained token for cliecy/homebrew-tap (contents and pull requests, read and write)
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and check only; create no tag, release or Homebrew PR
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  # Releases run one at a time and are never cancelled. GitHub keeps only the newest waiting run of a group,
+  # so runs that release nothing get their own group and cannot push out a waiting release.
+  group: >-
+    ${{ ((github.event_name == 'workflow_dispatch' && !inputs.dry_run) ||
+    (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
+    && 'release' || format('release-none-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      release: ${{ steps.find.outputs.release }}
+      sha: ${{ steps.find.outputs.sha }}
+      version: ${{ steps.find.outputs.version }}
+      tag: ${{ steps.find.outputs.tag }}
+      tag_exists: ${{ steps.find.outputs.tag_exists }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Find the release commit
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          flags=()
+          if [ "$MANUAL" = true ]; then flags+=(--manual); fi
+          if [ "$DRY_RUN" = true ]; then flags+=(--dry-run); fi
+          python3 -B scripts/release_check.py --repo "$REPO" --ref origin/master "${flags[@]}"
+
+  # Runs the build backend and the package itself, so it gets no write access and no environment.
+  build:
+    needs: check
+    if: needs.check.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - name: Check out the release commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+          path: source
+          persist-credentials: false
+      # The scripts and CHANGELOG come from master, so a fix to either applies when a release is retried.
+      - name: Check out the release tools
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: master
+          path: tools
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Build the package and write the notes
+        run: |
+          set -euo pipefail
+          mkdir out
+          uv build source -o out
+          rm -f out/.gitignore
+          python3 -B tools/scripts/prepare_release.py notes "$VERSION" > out/notes.md
+          test -f "out/gtop_tui-$VERSION-py3-none-any.whl"
+          test -f "out/gtop_tui-$VERSION.tar.gz"
+          cat out/notes.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Install the wheel in a clean environment
+        run: |
+          set -euo pipefail
+          uv venv --no-project --python 3.13 "$RUNNER_TEMP/clean"
+          uv pip install --python "$RUNNER_TEMP/clean" "out/gtop_tui-$VERSION-py3-none-any.whl"
+          reported=$("$RUNNER_TEMP/clean/bin/gtop-tui" --version)
+          echo "$reported"
+          [ "$reported" = "gtop-tui $VERSION" ]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: out
+          if-no-files-found: error
+
+  publish:
+    needs: [check, build]
+    if: needs.check.outputs.release == 'true' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ needs.check.outputs.sha }}
+      VERSION: ${{ needs.check.outputs.version }}
+      TAG: ${{ needs.check.outputs.tag }}
+      TAG_EXISTS: ${{ needs.check.outputs.tag_exists }}
+    steps:
+      - name: Check out the release commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/out
+      - name: Create the draft and check its files
+        run: |
+          set -euo pipefail
+          # A draft left by a failed run is replaced.
+          for id in $(gh api "repos/$REPO/releases?per_page=100" --paginate \
+                        --jq '.[] | select(.draft and .tag_name == env.TAG) | .id'); do
+            gh api -X DELETE "repos/$REPO/releases/$id"
+          done
+          cd "$RUNNER_TEMP/out"
+          files=("gtop_tui-$VERSION-py3-none-any.whl" "gtop_tui-$VERSION.tar.gz")
+          gh release create "$TAG" -R "$REPO" --draft --title "$TAG" --notes-file notes.md "${files[@]}"
+          check=$(mktemp -d)
+          gh release download "$TAG" -R "$REPO" -D "$check"
+          for file in "${files[@]}"; do cmp "$file" "$check/$file"; done
+      - name: Tag the release commit
+        # Users install from the tag, so it is pushed only once the draft is complete.
+        if: env.TAG_EXISTS != 'true'
+        run: |
+          set -euo pipefail
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            tag -a "$TAG" -m "$TAG" "$SHA"
+          git push origin "refs/tags/$TAG"
+      - name: Publish
+        run: |
+          set -euo pipefail
+          gh release edit "$TAG" -R "$REPO" --verify-tag --draft=false --latest
+          echo "Published https://github.com/$REPO/releases/tag/$TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # A problem here only warns: the release is already out. Re-run this job once it is solved.
+  homebrew:
+    needs: [check, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+    env:
+      REPO: ${{ github.repository }}
+      VERSION: ${{ needs.check.outputs.version }}
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Open the Homebrew tap PR
+        id: tap
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/source.tar.gz" \
+            "https://github.com/$REPO/archive/refs/tags/$TAG.tar.gz"
+          sha256=$(sha256sum "$RUNNER_TEMP/source.tar.gz" | cut -d' ' -f1)
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          [ -n "$GH_TOKEN" ] || { echo "TAP_TOKEN is not set."; exit 1; }
+
+          tap="$RUNNER_TEMP/tap"
+          branch="gtop-tui-$VERSION"
+          git clone --quiet https://github.com/cliecy/homebrew-tap.git "$tap"
+          python3 -B scripts/update_formula.py "$tap/Formula/gtop-tui.rb" --version "$VERSION" --sha256 "$sha256" \
+            --body "$RUNNER_TEMP/body.md"
+          cd "$tap"
+          if git diff --quiet; then
+            echo "The formula already has $VERSION."
+            exit 0
+          fi
+          gh auth setup-git --hostname github.com
+          # On a re-run the branch may be there already, perhaps with fixes. Keep it.
+          if [ -z "$(git ls-remote --heads origin "$branch")" ]; then
+            git switch --quiet -c "$branch"
+            git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit --quiet -am "gtop-tui $VERSION"
+            git push --quiet origin "$branch"
+          fi
+          url=$(gh api "repos/cliecy/homebrew-tap/pulls?state=all&head=cliecy:$branch" --jq '.[0].html_url // empty')
+          if [ -z "$url" ]; then
+            url=$(gh api repos/cliecy/homebrew-tap/pulls -f title="gtop-tui $VERSION" -f head="$branch" -f base=main \
+                    -F body=@"$RUNNER_TEMP/body.md" --jq .html_url)
+          fi
+          echo "Homebrew PR: $url" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Warn if Homebrew was not updated
+        if: steps.tap.outcome == 'failure'
+        env:
+          SHA256: ${{ steps.tap.outputs.sha256 }}
+        run: |
+          echo "::warning title=Homebrew was not updated::$TAG is published, but no PR was opened in cliecy/homebrew-tap: TAP_TOKEN is missing or was refused, or the step above failed (see its log). Fix it and re-run this job, or set the tag to $TAG and the SHA-256 to ${SHA256:-unknown} in Formula/gtop-tui.rb by hand."

@@ -2,15 +2,16 @@
 
 [中文](#中文) · [English](#english)
 
-本文件记录 gtop-tui 面向用户的改动。每合并一个 PR，在「未发布」和 "Unreleased" 下各加一条；发版时把这两段改为版本号，并据此撰写 GitHub release notes（流程见 [AGENTS.md](AGENTS.md)）。
+本文件记录 gtop-tui 面向用户的改动。每合并一个 PR，在「未发布」和 "Unreleased" 下各加一条；发版时 `scripts/prepare_release.py` 把这两段移到新版本号下，GitHub release notes 由此自动生成（流程见 [AGENTS.md](AGENTS.md)）。
 
-This file records user-visible changes to gtop-tui. Every merged PR adds one line under both 未发布 and Unreleased. At release time those sections become the version and the GitHub release notes are written from them (see [AGENTS.md](AGENTS.md)).
+This file records user-visible changes to gtop-tui. Every merged PR adds one line under both 未发布 and Unreleased. At release time `scripts/prepare_release.py` moves them under the new version, and the GitHub release notes are generated from them (see [AGENTS.md](AGENTS.md)).
 
 ## 中文
 
 ### 未发布
 
 - 内部：新增 `AGENTS.md` 维护指南与本 `CHANGELOG.md`。
+- 内部：合并发版 PR 后由 GitHub Actions 自动构建、打 tag 并发布；新增 PR 合并检查。
 
 ### [0.2.1] - 2026-12-17
 
@@ -32,6 +33,7 @@ This file records user-visible changes to gtop-tui. Every merged PR adds one lin
 ### Unreleased
 
 - Internal: added the `AGENTS.md` maintenance guide and this `CHANGELOG.md`.
+- Internal: merging the release PR now builds, tags and publishes the release through GitHub Actions; added merge checks for pull requests.
 
 ### [0.2.1] - 2026-12-17
 
