@@ -12,6 +12,7 @@ This file records user-visible changes to gtop-tui. Every merged PR adds one lin
 
 ### [1.0.0] - 2026-12-23
 
+- 内部：程序关闭过程中不再触发界面刷新和通知，消除一处偶发的测试失败。
 - 新增「等空卡」：按 `w` 填写需要几张 GPU（可限定主机和型号），同一台主机够数时通知你一次，包括应用内提示、终端响铃，以及终端或系统支持时的桌面通知。
 - 新增 `gtop-tui wait`：在脚本里等空闲 GPU，等到后输出主机名和 `CUDA_VISIBLE_DEVICES`（Slurm 集群输出节点名和 `srun` 命令），超时和出错有各自的退出码。它不会占用或预留 GPU。
 - 新增 `gtop-tui probe --json` 和 `gtop-tui hosts --json`，字段稳定并有文档；不加 `--json` 时输出不变。
@@ -51,6 +52,7 @@ This file records user-visible changes to gtop-tui. Every merged PR adds one lin
 
 ### [1.0.0] - 2026-12-23
 
+- Internal: no screen refresh or notice runs while the app is shutting down, which fixes an occasional test failure.
 - New free GPU watch: press `w`, say how many GPUs you need (optionally on which hosts and which model), and get told once when one host has enough. It notifies in the app, with the terminal bell, and on the desktop where the terminal or system supports it.
 - New `gtop-tui wait`: wait for free GPUs from a script. It prints the host and `CUDA_VISIBLE_DEVICES` when they are there (on Slurm, the node and an `srun` command), and timeout and errors have their own exit codes. It does not occupy or reserve the GPUs.
 - New `gtop-tui probe --json` and `gtop-tui hosts --json` with stable, documented fields. Without `--json` the output is unchanged.

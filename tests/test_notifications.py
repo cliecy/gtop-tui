@@ -265,6 +265,35 @@ class TestTUI:
         run_app(tmp_path, scenario)
 
 
+    def test_callbacks_during_shutdown(self, tmp_path, monkeypatch):
+        """Textual removes the widgets before our timer and poller stop: a refresh
+        or a notice in between must do nothing."""
+        store = make_store(tmp_path)
+        app = GTopApp(store=store)
+        seen = []
+        monkeypatch.setattr(app, "bell", lambda: seen.append("bell"))
+        stop_store = store.shutdown
+
+        async def late_callbacks():     # awaited by on_unmount, which is inside that gap
+            assert not app.query("#status-bar")
+            for late in (app._tick, lambda: app._alert("title", "message")):
+                try:
+                    late()
+                except Exception as exc:  # noqa: BLE001 — on_unmount would swallow it
+                    seen.append(exc)
+            seen.append("done")
+            await stop_store()
+
+        monkeypatch.setattr(store, "shutdown", late_callbacks)
+
+        async def scenario():
+            async with app.run_test() as pilot:
+                await pilot.pause()
+
+        asyncio.run(scenario())
+        assert seen == ["done"]
+
+
 class TestDesktop:
     def test_terminal_sequence(self):
         assert desktop_notify.terminal_sequence("t", "b", {"TERM_PROGRAM": "ghostty"}) == "\x1b]9;t: b\x07"
