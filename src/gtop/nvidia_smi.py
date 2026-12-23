@@ -114,7 +114,7 @@ if [ $HAS_SLURM -eq 1 ]; then
   echo "__GTOP_SLURM_JOBS_V2__"
   if ! squeue -h -O "JobID:|,UserName:|,Partition:|,State:|,TimeUsed:|,TimeLimit:|,NodeList:|,Reason:|,tres-alloc:|,tres-per-node:|,tres-per-job:|,NumNodes:|,NumCPUs:|,Name:" 2>/dev/null; then
     echo "__GTOP_SLURM_JOBS_V1__"
-    squeue -h -o "%i|%u|%P|%T|%M|%l|%N|%R|%b|%D|%C|%j" 2>/dev/null || true
+    squeue -h -o "%i|%u|%P|%T|%M|%l|%N|%R|%b|%D|%C|%j" 2>/dev/null || echo "__GTOP_SLURM_JOBS_FAILED__"
   fi
 fi
 if [ $HAS_SMI -eq 1 ]; then
@@ -173,6 +173,7 @@ class NvidiaSMIParser:
         slurm_sinfo_lines: list[str] = []
         slurm_jobs_v2_lines: list[str] = []
         slurm_jobs_v1_lines: list[str] = []
+        slurm_jobs_ok = True
         smi_return_code: Optional[int] = None
 
         for raw_line in output.split("\n"):
@@ -189,11 +190,14 @@ class NvidiaSMIParser:
                     pass
                 continue
 
+            if trimmed == "__GTOP_SLURM_PRESENT__":
+                slurm_present = True
+                continue
+            if trimmed == "__GTOP_SLURM_JOBS_FAILED__":
+                slurm_jobs_ok = False
+                continue
             if trimmed in _SECTION_MARKERS:
-                if trimmed == "__GTOP_SLURM_PRESENT__":
-                    slurm_present = True
-                else:
-                    section = _SECTION_MARKERS[trimmed]
+                section = _SECTION_MARKERS[trimmed]
                 continue
 
             if not trimmed:
@@ -236,6 +240,7 @@ class NvidiaSMIParser:
             # Treat as an active Slurm cluster if at least one node or partition came back
             if parsed_slurm.nodes or parsed_slurm.partitions:
                 slurm_snapshot = parsed_slurm
+                slurm_snapshot.jobs_ok = slurm_jobs_ok
 
         gpus: list[GPUMetric] = []
         smi_failed = (

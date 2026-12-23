@@ -25,8 +25,9 @@ from .models import (
 from .nvidia_smi import NvidiaSMIParseError
 from .settings_store import SettingsStore
 from .slurm import SlurmClusterSnapshot, SlurmLiveNodeSnapshot, SlurmNodeMetric
-from .ssh_client import SSHClient, SSHClientError
+from .ssh_client import SSHClient
 from .ssh_config import SSHConfigParser, expand_tilde
+from .watch import FreeGPUWatcher, GPUWatch, JobChanges, SlurmJobTracker, WatchHit
 
 
 class ClusterMonitorStore:
@@ -42,6 +43,11 @@ class ClusterMonitorStore:
         self.settings: AppSettings = self.settings_store.load()
         self.ssh_client = ssh_client or SSHClient()
         self.on_change = on_change
+        self.on_gpu_watch_hit: Optional[Callable[[WatchHit], None]] = None
+        self.on_job_changes: Optional[Callable[[str, JobChanges], None]] = None
+
+        self._gpu_watcher: Optional[FreeGPUWatcher] = None
+        self._job_tracker = SlurmJobTracker()
 
         self.ssh_config_parser = SSHConfigParser()
         self.rule_engine = FilterRuleEngine()
@@ -208,6 +214,41 @@ class ClusterMonitorStore:
         return summaries
 
     # ------------------------------------------------------------------
+    # Free GPU watch & Slurm job notices. Both only look at samples the
+    # poller takes anyway; they never connect to a host by themselves.
+    # ------------------------------------------------------------------
+
+    @property
+    def gpu_watch(self) -> Optional[GPUWatch]:
+        return self._gpu_watcher.watch if self._gpu_watcher else None
+
+    def start_gpu_watch(self, watch: GPUWatch) -> None:
+        self._gpu_watcher = FreeGPUWatcher(watch)
+        self._notify()
+
+    def cancel_gpu_watch(self) -> None:
+        self._gpu_watcher = None
+        self._notify()
+
+    def _sample_succeeded(self, state: HostMonitorState) -> None:
+        alias = state.config.alias
+        if self._gpu_watcher is not None:
+            hit = self._gpu_watcher.observe(alias, state, self.settings.idle_threshold)
+            if hit is not None:
+                self._gpu_watcher = None    # fires once
+                if self.on_gpu_watch_hit is not None:
+                    self.on_gpu_watch_hit(hit)
+        # Tracked even while switched off, so switching on needs no new baseline.
+        changes = self._job_tracker.observe(alias, state.slurm)
+        if changes and self.settings.slurm_job_notifications and self.on_job_changes is not None:
+            self.on_job_changes(alias, changes)
+
+    def _sample_failed(self, alias: str) -> None:
+        if self._gpu_watcher is not None:
+            self._gpu_watcher.sample_failed(alias)
+        self._job_tracker.forget(alias)
+
+    # ------------------------------------------------------------------
     # Configuration & rules
     # ------------------------------------------------------------------
 
@@ -262,6 +303,8 @@ class ClusterMonitorStore:
             else (ManualHostOverride.force_enable if selected else ManualHostOverride.force_disable)
         )
         self.set_manual_override(alias, override)
+        if not selected and override is not ManualHostOverride.force_disable:
+            self.ssh_client.close_control_master(alias, self.settings.ssh_config_path)
 
     def set_hosts_selected(self, aliases: list[str], selected: bool) -> None:
         def mutate(s: AppSettings) -> None:
@@ -322,6 +365,7 @@ class ClusterMonitorStore:
                 existing.matched_rule_id = evaluation.matched_rule_id
                 if not evaluation.is_monitored:
                     existing.status = HostConnectionStatus.idle()
+                    self._sample_failed(host.alias)
                 elif became_monitored:
                     existing.status = HostConnectionStatus.connecting()
                     existing.last_updated = None
@@ -454,29 +498,34 @@ class ClusterMonitorStore:
                 state.status = HostConnectionStatus.connecting()
                 self._notify()
 
+            snapshot = None
+            failure: Optional[Exception] = None
             try:
                 snapshot = await self.ssh_client.poll_host(
                     alias=alias,
                     ssh_config_path=self.settings.ssh_config_path,
                     timeout_seconds=self.settings.ssh_timeout_seconds,
                 )
-            except NvidiaSMIParseError as exc:
+            except Exception as exc:  # noqa: BLE001
+                failure = exc
+
+            state = self.host_states.get(alias)
+            if state is None or not state.is_monitored:
+                # Unselected while the probe was in flight. The probe may have
+                # opened its connection after we closed the previous one.
+                await self.ssh_client.aclose_control_master(alias, self.settings.ssh_config_path)
+                return
+
+            if snapshot is None:
+                self._sample_failed(alias)
                 state.consecutive_failures += 1
                 state.last_updated = time.time()
-                if exc.kind == NvidiaSMIParseError.NO_NVIDIA_SMI:
+                if isinstance(failure, NvidiaSMIParseError) and failure.kind == NvidiaSMIParseError.NO_NVIDIA_SMI:
                     state.status = HostConnectionStatus.no_gpu()
                     state.gpus = []
                     state.slurm = None
                 else:
-                    state.status = HostConnectionStatus.error(str(exc))
-            except SSHClientError as exc:
-                state.consecutive_failures += 1
-                state.last_updated = time.time()
-                state.status = HostConnectionStatus.error(str(exc))
-            except Exception as exc:  # noqa: BLE001
-                state.consecutive_failures += 1
-                state.last_updated = time.time()
-                state.status = HostConnectionStatus.error(str(exc))
+                    state.status = HostConnectionStatus.error(str(failure))
             else:
                 state.status = HostConnectionStatus.online()
                 state.remote_hostname = snapshot.remote_hostname
@@ -520,6 +569,7 @@ class ClusterMonitorStore:
                 )
                 state.host_history.append(host_sample)
                 del state.host_history[:-max_history]
+                self._sample_succeeded(state)
         finally:
             self._in_flight.discard(alias)
 

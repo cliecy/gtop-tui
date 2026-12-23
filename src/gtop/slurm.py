@@ -241,6 +241,7 @@ class SlurmClusterSnapshot:
     nodes: list[SlurmNodeMetric] = field(default_factory=list)
     partitions: list[SlurmPartitionSummary] = field(default_factory=list)
     jobs: list[SlurmJobMetric] = field(default_factory=list)
+    jobs_ok: bool = True    # False: squeue failed, so `jobs` says nothing
 
     @property
     def gpu_nodes(self) -> list[SlurmNodeMetric]:
@@ -493,6 +494,10 @@ class SlurmParser:
                 gpu_type=primary_type,
                 total_gpus=gres.total,
                 allocated_gpus=0,
+                gpu_breakdown=[
+                    SlurmGPUTypeCount(type=format_gpu_type(t), total=count, allocated=0)
+                    for t, count in sorted(gres.typed.items())
+                ],
                 cpus_allocated=cpus_alloc,
                 cpus_total=cpus_tot,
                 cpu_load=load,
@@ -957,6 +962,9 @@ def _replace_ci(text: str, old: str, new: str) -> str:
 
 def _classify_node_state(raw: str) -> SlurmNodeStateCategory:
     upper = raw.upper()
+    # Trailing "*": the node is not responding and gets no new work.
+    if upper.endswith("*"):
+        return SlurmNodeStateCategory.down
     if any(s in upper for s in ("DOWN", "FAIL", "NOT_RESPONDING", "POWERED_DOWN")):
         return SlurmNodeStateCategory.down
     if any(s in upper for s in ("DRAIN", "MAINT", "RESERVED", "RESV")):

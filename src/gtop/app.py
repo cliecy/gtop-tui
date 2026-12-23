@@ -4,6 +4,7 @@ Views: 主机选择 / 集群总览 / 空闲 GPU / 进程汇总 / Slurm.
 
 CLI:
     gtop-tui                  interactive TUI
+    gtop-tui wait <alias>...  block until enough GPUs on one host are free
     gtop-tui probe <alias>    one-shot probe of a single host (debug/CI)
     gtop-tui hosts            list hosts parsed from ~/.ssh/config
 """
@@ -12,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+import tempfile
 import time
 
 from rich.text import Text
@@ -20,7 +22,7 @@ from textual.app import App, ComposeResult
 from textual.containers import Vertical, VerticalScroll
 from textual.widgets import DataTable, Footer, Static
 
-from . import __version__
+from . import __version__, desktop_notify, json_output
 from .filters import FilterRuleEngine
 from .models import (
     AppSettings,
@@ -42,7 +44,11 @@ from .render import (
 from .settings_store import SettingsStore
 from .ssh_client import SSHClient, SSHClientError
 from .ssh_config import SSHConfigParser
+from .slurm import SlurmJobMetric
 from .store import ClusterMonitorStore
+from .wait import duration, positive_int, run_wait
+from .watch import JobChanges, WatchHit
+from .watch_screen import WatchScreen
 
 
 VIDEOS = {
@@ -91,6 +97,12 @@ def _status_text(state: HostMonitorState) -> Text:
             detail = detail[:39] + "…"
         label = f"{label}({detail})"
     return _tx(label, style_map.get(st.tag))
+
+
+def _job_list(jobs: list[SlurmJobMetric]) -> str:
+    """`123 train、124 eval 等 5 个`: an ending array must not flood the screen."""
+    names = "、".join(f"{j.job_id} {j.name}" if j.name != j.job_id else j.job_id for j in jobs[:3])
+    return names if len(jobs) <= 3 else f"{names} 等 {len(jobs)} 个"
 
 
 class GTopApp(App):
@@ -147,6 +159,8 @@ class GTopApp(App):
         ("3", "show_view('idle')", "空卡"),
         ("4", "show_view('processes')", "进程"),
         ("5", "show_view('slurm')", "Slurm"),
+        ("w", "toggle_watch", "等空卡"),
+        ("n", "toggle_job_notices", "作业通知"),
         ("r", "refresh_now", "刷新"),
         ("s", "reload_config", "重载配置"),
         ("space", "space_action", "勾选/暂停"),
@@ -227,6 +241,8 @@ class GTopApp(App):
         if self._store is None:
             self._store = ClusterMonitorStore(on_change=self._mark_dirty)
         self._store.on_change = self._mark_dirty
+        self._store.on_gpu_watch_hit = self._on_gpu_watch_hit
+        self._store.on_job_changes = self._on_job_changes
 
         for view_id in VIDEOS.values():
             container = self.query_one(f"#{view_id}")
@@ -303,7 +319,7 @@ class GTopApp(App):
                 continue
             for col_key, cell in zip(col_keys, cells):
                 try:
-                    table.update_cell(key, col_key, cell, update_width=False)
+                    table.update_cell(key, col_key, cell, update_width=True)
                 except Exception:
                     pass
             cache[key] = tokens
@@ -349,6 +365,68 @@ class GTopApp(App):
             except Exception:
                 pass
         table.focus()
+        self.refresh_bindings()
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """Keys that only do something in one view are only offered there."""
+        if action in ("picker_all", "picker_none"):
+            return self.current_view == "picker"
+        if action == "toggle_job_notices":
+            return self.current_view == "slurm"
+        return True
+
+    # ------------------------------------------------------------------
+    # Free GPU watch & Slurm job notices
+    # ------------------------------------------------------------------
+
+    def action_toggle_watch(self) -> None:
+        if self.store.gpu_watch is not None:
+            self.store.cancel_gpu_watch()
+            self.notify("已取消等待空卡", timeout=2)
+            return
+        aliases = [s.config.alias for s in self.store.monitored_host_states]
+        if not aliases:
+            self.notify("请先在主机选择器(1)勾选要监控的主机", timeout=3)
+            return
+
+        def start(watch) -> None:
+            if watch is None:
+                return
+            self.store.start_gpu_watch(watch)
+            if self.store.is_paused:
+                self.notify("轮询已暂停，恢复后才会检测空卡", severity="warning", timeout=5)
+
+        self.push_screen(WatchScreen(aliases), start)
+
+    def action_toggle_job_notices(self) -> None:
+        def mutate(s: AppSettings) -> None:
+            s.slurm_job_notifications = not s.slurm_job_notifications
+        self.store.update_settings(mutate)
+        on = self.store.settings.slurm_job_notifications
+        self.notify("我的作业开始或结束时会通知你" if on else "已关闭作业通知", timeout=3)
+
+    def _on_gpu_watch_hit(self, hit: WatchHit) -> None:
+        # Stays until dismissed (Esc / click): the user is probably away.
+        self._alert(
+            "有空闲 GPU 了",
+            f"{hit.place} 空闲 {hit.found.free} 张",
+            hit.srun_command or f"CUDA_VISIBLE_DEVICES={hit.cuda_visible_devices}",
+            timeout=24 * 3600,
+        )
+
+    def _on_job_changes(self, alias: str, changes: JobChanges) -> None:
+        for title, jobs in (("作业已开始", changes.started), ("作业已结束", changes.ended)):
+            if jobs:
+                self._alert(title, f"{alias}：{_job_list(jobs)}", timeout=60)
+
+    def _alert(self, title: str, message: str, command: str = "", timeout: float = 60) -> None:
+        """In-app notice + terminal bell + desktop notification."""
+        text = f"{message}\n{command}" if command else message
+        # Host and job names are data, not markup.
+        self.notify(text.replace("[", "\\["), title=title, timeout=timeout)
+        self.bell()
+        if not self.is_headless and self._driver is not None:
+            desktop_notify.send(title, message, self._driver.write)
 
     def action_refresh_now(self) -> None:
         self.store._spawn(self.store.refresh_all_now())
@@ -388,6 +466,7 @@ class GTopApp(App):
         self.store.set_hosts_selected(aliases, False)
 
     def action_escape_view(self) -> None:
+        self.clear_notifications()
         if self.current_view in ("detail", "node-live"):
             if self.current_view == "node-live":
                 self._cancel_live_task()
@@ -518,6 +597,8 @@ class GTopApp(App):
         self._dirty = True
 
     def _tick(self) -> None:
+        if len(self.screen_stack) > 1:
+            return      # a dialog is open; older Textual would look for our widgets in it
         self._render_status_bar()
         if self._dirty:
             self._dirty = False
@@ -603,6 +684,9 @@ class GTopApp(App):
         store = self.store
         line = Text()
         line.append(f" gtop-tui v{__version__} ", style="bold")
+        watch = store.gpu_watch
+        if watch is not None:
+            line.append(f"│ 等待 {watch.count} 张空卡 ", style="bold yellow")
         line.append("│", style="dim")
         line.append(f" 在线 {store.online_host_count}/{len(store.monitored_host_states)} 主机 ", style="cyan")
         line.append("│", style="dim")
@@ -776,6 +860,7 @@ class GTopApp(App):
         if not hosts:
             for tid in ("table-slurm-partitions", "table-slurm-nodes", "table-slurm-jobs"):
                 self._reconcile_table(tid, {})
+            self.query_one("#slurm-header", Static).update("")
             return
 
         # Partitions
@@ -833,12 +918,9 @@ class GTopApp(App):
         job_id = "table-slurm-jobs"
         table = self.query_one(f"#{job_id}", DataTable)
         job_rows: dict[str, list] = {}
-        current_user = None
-        if hosts and hosts[0].slurm:
-            current_user = hosts[0].slurm.current_user
         for host, job in store.all_slurm_jobs:
             key = f"{host.config.alias}::{job.job_id}"
-            is_mine = job.is_owned_by(current_user)
+            is_mine = job.is_owned_by(host.slurm.current_user)
             style = "bold cyan" if is_mine else None
             nodes = ",".join(job.expanded_nodes[:3]) + ("…" if len(job.expanded_nodes) > 3 else "")
             job_rows[key] = [
@@ -863,6 +945,8 @@ class GTopApp(App):
                     f"空闲 {host.slurm.free_gpus} · 作业 {len(host.slurm.jobs)} 条"
                     f"（我的 {len(host.slurm.my_jobs)}）· c 复制节点 srun 命令"
                 )
+        if store.settings.slurm_job_notifications:
+            chunks.append("作业通知已开")
         header.update(" · ".join(chunks))
 
     # ------------------------------------------------------------------
@@ -1007,7 +1091,7 @@ class GTopApp(App):
 # CLI entry points
 # ---------------------------------------------------------------------------
 
-def _print_host_list(config_path: str) -> int:
+def _print_host_list(config_path: str, as_json: bool = False) -> int:
     parser = SSHConfigParser()
     try:
         hosts = parser.parse_file(config_path)
@@ -1016,6 +1100,10 @@ def _print_host_list(config_path: str) -> int:
         return 1
     engine = FilterRuleEngine()
     settings = SettingsStore().load()
+    if as_json:
+        entries = [(host, engine.evaluate(host, settings)) for host in hosts]
+        print(json_output.dumps(json_output.hosts_document(entries)))
+        return 0
     print(f"{'别名':<24} {'分组':<14} {'连接':<28} {'来源':<14} 说明")
     for host in hosts:
         evaluation = engine.evaluate(host, settings)
@@ -1028,9 +1116,9 @@ def _print_host_list(config_path: str) -> int:
     return 0
 
 
-def _print_probe(alias: str, config_path: str, timeout: float) -> int:
-    async def _run() -> int:
-        client = SSHClient()
+def _print_probe(alias: str, config_path: str, timeout: float, as_json: bool = False) -> int:
+    async def _run(control_dir: str) -> int:
+        client = SSHClient(control_dir=control_dir)
         try:
             snapshot = await client.poll_host(alias, config_path, timeout)
         except Exception as exc:
@@ -1038,6 +1126,10 @@ def _print_probe(alias: str, config_path: str, timeout: float) -> int:
             await client.aclose_all_control_masters()
             return 1
         await client.aclose_all_control_masters()
+        if as_json:
+            threshold = SettingsStore().load().idle_threshold
+            print(json_output.dumps(json_output.probe_document(alias, snapshot, threshold)))
+            return 0
         print(f"主机: {snapshot.remote_hostname or alias} · 用户: {snapshot.remote_username or '?'} · 延迟 {snapshot.latency_ms}ms")
         if snapshot.gpus:
             for gpu in snapshot.gpus:
@@ -1061,7 +1153,9 @@ def _print_probe(alias: str, config_path: str, timeout: float) -> int:
                 print(f"  作业 {job.job_id} {job.user}{mine} {job.state.short_label(job.raw_state)} GPUs={job.gpu_count} {job.reason}")
         return 0
 
-    return asyncio.run(_run())
+    # Own control directory: closing it must not cut a running TUI's connections.
+    with tempfile.TemporaryDirectory(prefix="gtop-", dir="/tmp", ignore_cleanup_errors=True) as control_dir:
+        return asyncio.run(_run(control_dir))
 
 
 def main() -> int:
@@ -1076,15 +1170,32 @@ def main() -> int:
     probe.add_argument("alias")
     probe.add_argument("--config", default="~/.ssh/config")
     probe.add_argument("--timeout", type=float, default=10.0)
+    probe.add_argument("--json", action="store_true", help="输出 JSON（格式见 README）")
 
     hosts = sub.add_parser("hosts", help="列出 ~/.ssh/config 解析出的主机")
     hosts.add_argument("--config", default="~/.ssh/config")
+    hosts.add_argument("--json", action="store_true", help="输出 JSON（格式见 README）")
+
+    wait = sub.add_parser(
+        "wait",
+        help="等到某台主机有足够的空闲 GPU，再输出 CUDA_VISIBLE_DEVICES",
+        description="等到某台主机连续两次采样都有足够的空闲 GPU，输出 CUDA_VISIBLE_DEVICES 后退出。"
+                    "只连接命令行里写明的主机；不会占用或预留 GPU。",
+        epilog="退出码：0 等到了；1 所有主机都无法采集；2 参数错误；124 超时；130 / 143 被中断。",
+    )
+    wait.add_argument("hosts", nargs="+", metavar="alias", help="SSH 主机别名，可写多个，任一台满足即可")
+    wait.add_argument("-n", "--gpus", type=positive_int, default=1, metavar="N", help="同一台主机上需要的 GPU 数（默认 1）")
+    wait.add_argument("--model", default="", help="只算型号包含这段文字的 GPU，如 4090、a100")
+    wait.add_argument("--timeout", type=duration, default=None, metavar="T", help="最长等待时间：秒数或 30m / 8h（默认一直等）")
+    wait.add_argument("--config", default="~/.ssh/config")
 
     args = arg_parser.parse_args()
     if args.command == "probe":
-        return _print_probe(args.alias, args.config, args.timeout)
+        return _print_probe(args.alias, args.config, args.timeout, args.json)
     if args.command == "hosts":
-        return _print_host_list(args.config)
+        return _print_host_list(args.config, args.json)
+    if args.command == "wait":
+        return run_wait(args)
 
     app = GTopApp()
     app.run()
