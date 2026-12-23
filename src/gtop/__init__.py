@@ -5,4 +5,4 @@ faithful port of the Swift `GTopCore` (see ~/Projects/gtop-gui), verified
 against the shared fixtures under tests/data/.
 """
 
-__version__ = "0.2.1"
+__version__ = "1.0.0"
