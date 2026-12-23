@@ -52,6 +52,10 @@ class SSHClientError(Exception):
     LAUNCH_FAILED = "launchFailed"
 
 
+def default_control_dir() -> str:
+    return f"/tmp/gtop-ssh-{os.getuid()}"
+
+
 def _is_safe_slurm_token(token: str) -> bool:
     return bool(token) and all(ch.isalnum() or ch in "-_." for ch in token)
 
@@ -77,9 +81,11 @@ class _ProcessOutput:
 
 
 class SSHClient:
-    def __init__(self) -> None:
-        self._uid = os.getuid()
-        self.control_dir = f"/tmp/gtop-ssh-{self._uid}"
+    # A file this old belongs to a session that is gone, not to a probe in flight.
+    STALE_IO_SECONDS = 3600.0
+
+    def __init__(self, control_dir: Optional[str] = None) -> None:
+        self.control_dir = control_dir or default_control_dir()
         self.io_dir = f"{self.control_dir}/io"
         self.probe_script_path = f"{self.control_dir}/probe.sh"
         self.smi_only_script_path = f"{self.control_dir}/smi-only.sh"
@@ -87,11 +93,15 @@ class SSHClient:
 
         os.makedirs(self.control_dir, mode=0o700, exist_ok=True)
         os.makedirs(self.io_dir, mode=0o700, exist_ok=True)
-        # Clean stale temp IO files from previous sessions
+        # Clean stale temp IO files from previous sessions. Another gtop-tui may
+        # be running right now: its files must stay.
+        oldest = time.time() - self.STALE_IO_SECONDS
         try:
             for item in os.listdir(self.io_dir):
+                path = os.path.join(self.io_dir, item)
                 try:
-                    os.remove(os.path.join(self.io_dir, item))
+                    if os.path.getmtime(path) < oldest:
+                        os.remove(path)
                 except OSError:
                     pass
         except OSError:
@@ -127,6 +137,10 @@ class SSHClient:
             if "permission denied" in stderr.lower() or "host key verification failed" in stderr.lower():
                 raise SSHClientError(SSHClientError.AUTH_FAILED, cleaned)
             raise SSHClientError(SSHClientError.CONNECTION_FAILED, cleaned)
+
+        if "__GTOP_" in stdout and "__GTOP_END__" not in stdout and "__GTOP_ERR__" not in stdout:
+            # Cut off half way: missing jobs or processes would read as "none".
+            raise SSHClientError(SSHClientError.CONNECTION_FAILED, "采集中途断开，输出不完整")
 
         parsed = self._parser.parse(stdout)
         from .models import HostPollSnapshot  # local import to avoid cycles

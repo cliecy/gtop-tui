@@ -292,11 +292,12 @@ def test_run_subprocess_cancellation_kills_child_and_cleans_tmp():
     async def _inner():
         from gtop.ssh_client import SSHClient
         client = SSHClient()
+        seconds = f"30.{os.getpid()}"  # tells our child from another test run's
 
         async def _victim():
             return await client._run_subprocess(
                 executable="/bin/sleep",
-                arguments=["30"],
+                arguments=[seconds],
                 stdin_file=None,
                 timeout_seconds=30.0,
             )
@@ -315,7 +316,7 @@ def test_run_subprocess_cancellation_kills_child_and_cleans_tmp():
         # the child sleep is actually dead
         await asyncio.sleep(0.1)
         result = await asyncio.create_subprocess_exec(
-            "pgrep", "-f", "sleep 30",
+            "pgrep", "-f", f"sleep {seconds}",
             stdout=asyncio.subprocess.PIPE,
         )
         out, _ = await result.communicate()

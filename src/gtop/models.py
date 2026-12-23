@@ -434,6 +434,7 @@ class AppSettings:
     auto_connect_when_no_include_rules: bool = False
     idle_threshold: IdleThreshold = field(default_factory=IdleThreshold)
     show_menu_bar_extra: bool = True
+    slurm_job_notifications: bool = False
 
     @staticmethod
     def default_rules() -> list[HostFilterRule]:
@@ -470,6 +471,7 @@ class AppSettings:
             "autoConnectWhenNoIncludeRules": self.auto_connect_when_no_include_rules,
             "idleThreshold": self.idle_threshold.to_dict(),
             "showMenuBarExtra": self.show_menu_bar_extra,
+            "slurmJobNotifications": self.slurm_job_notifications,
         }
 
     @classmethod
@@ -487,6 +489,7 @@ class AppSettings:
             auto_connect_when_no_include_rules=bool(d.get("autoConnectWhenNoIncludeRules", False)),
             idle_threshold=IdleThreshold.from_dict(d.get("idleThreshold", {})),
             show_menu_bar_extra=bool(d.get("showMenuBarExtra", True)),
+            slurm_job_notifications=bool(d.get("slurmJobNotifications", False)),
         )
 
 

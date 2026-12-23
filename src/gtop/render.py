@@ -26,14 +26,14 @@ def temp_style(temp: float | None) -> str:
     return "green"
 
 
-def make_bar(frac: float, width: int = 14, color: str | None = None, show_pct: bool = True) -> Text:
-    """A horizontal block bar like `██▊····   73%`."""
-    frac = max(0.0, min(1.0, frac / 100.0 if frac > 1.0001 else frac))
+def make_bar(pct: float, width: int = 14, color: str | None = None, show_pct: bool = True) -> Text:
+    """A horizontal block bar like `██▊····   73%`. `pct` is 0-100."""
+    frac = max(0.0, min(1.0, pct / 100.0))
     filled = frac * width
     whole = int(filled)
     remainder = filled - whole
     if color is None:
-        color = util_style(frac * 100 if frac <= 1 else frac)
+        color = util_style(frac * 100)
     parts = Text()
     if whole > 0:
         parts.append(FULL_BLOCK * whole, style=color)
