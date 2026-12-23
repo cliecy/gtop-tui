@@ -130,25 +130,7 @@ uv run python scripts/screenshot.py <你的主机别名>
 
 ### 待同步到 Swift 端的行为修正
 
-- **Slurm "Gres-only" 集群适配**（Slurm 26.05 Gres-only 形态实测）：
-  `scontrol` 输出的 `CfgTRES`/`AllocTRES` 不含 `gres/gpu`，也无 `GresUsed=` 时，
-  Python 端（`slurm.py` `SlurmParser.parse`）已改为从运行中作业反推每节点占卡数
-  （复用 sinfo 回退用的 `enrichFallbackNodesWithJobs` 逻辑）；
-  Swift `SlurmParser.swift` 同样条件下的修正待在 macOS 上同步编译验证。
-  回归 fixture：`tests/data/slurm_scontrol_no_gres_tres.txt`。
-- **pam_slurm_adopt 提示修复**：`probe_slurm_node_live_gpu` 直接 SSH 失败时，
-  原两端实现只检查摘要后的最后一行 stderr，尾随的 `Connection closed`
-  会吞掉真因 `Access denied by pam_slurm_adopt`；Python 端已改为检查完整
-  stderr 并给出可操作提示（有活跃作业时走 `srun --jobid --overlap`）。
-  `SSHClient.swift` 同待同步。实测集群：pam_slurm_adopt 要求节点上有活跃作业才允许登录。
-- **`squeue` 失败标记**：探测脚本（`nvidia_smi.py` `REMOTE_PROBE_SCRIPT`）在两种 `squeue` 都失败时
-  输出 `__GTOP_SLURM_JOBS_FAILED__`，解析为 `SlurmClusterSnapshot.jobs_ok = False`，避免把失败当成空队列；
-  对应 `NvidiaSMIParser.swift` / `SlurmModels.swift`。回归测试：`tests/test_watch.py`（基于 `slurm_scontrol_no_gres_tres.txt`）。
-- **输出中途断开**：`ssh_client.py` `poll_host` 把没有 `__GTOP_END__` 的输出当作采集失败；对应 `SSHClient.swift`。
-  回归测试：`tests/test_notifications.py`（基于 `slurm_login_full.txt`）。
-- **无响应的 Slurm 节点**：`slurm.py` `_classify_node_state` 把以 `*` 结尾的状态（如 `idle*`）归为离线，不再算作空闲；
-  `_parse_sinfo_node_fallback` 同时填充 `gpu_breakdown`，sinfo 回退时分区也能显示 GPU 型号。对应 `SlurmParser.swift`。
-  回归测试：`tests/test_notifications.py`（基于 `slurm_sinfo_v1_fallback.txt`）。
+目前没有。
 
 ## 许可证
 

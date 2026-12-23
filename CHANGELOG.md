@@ -10,6 +10,8 @@ This file records user-visible changes to gtop-tui. Every merged PR adds one lin
 
 ### 未发布
 
+- 内部：程序关闭过程中不再触发界面刷新和通知，消除一处偶发的测试失败。
+
 ### [1.0.0] - 2026-12-23
 
 - 新增「等空卡」：按 `w` 填写需要几张 GPU（可限定主机和型号），同一台主机够数时通知你一次，包括应用内提示、终端响铃，以及终端或系统支持时的桌面通知。
@@ -48,6 +50,8 @@ This file records user-visible changes to gtop-tui. Every merged PR adds one lin
 ## English
 
 ### Unreleased
+
+- Internal: no screen refresh or notice runs while the app is shutting down, which fixes an occasional test failure.
 
 ### [1.0.0] - 2026-12-23
 

@@ -421,6 +421,8 @@ class GTopApp(App):
 
     def _alert(self, title: str, message: str, command: str = "", timeout: float = 60) -> None:
         """In-app notice + terminal bell + desktop notification."""
+        if not self.is_running:
+            return      # shutting down: the poller is stopped after the terminal is closed
         text = f"{message}\n{command}" if command else message
         # Host and job names are data, not markup.
         self.notify(text.replace("[", "\\["), title=title, timeout=timeout)
@@ -597,6 +599,8 @@ class GTopApp(App):
         self._dirty = True
 
     def _tick(self) -> None:
+        if not self.is_running:
+            return      # shutting down: Textual removes the widgets before it stops the timer
         if len(self.screen_stack) > 1:
             return      # a dialog is open; older Textual would look for our widgets in it
         self._render_status_bar()
